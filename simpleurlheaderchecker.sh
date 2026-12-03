@@ -149,6 +149,17 @@ check_ssl() {
         | cut -d= -f2
 }
 
+to_epoch() {
+
+ local d="$1"
+
+ # GNU date (Linux)
+ date -d "$d" +%s 2>/dev/null && return
+
+ # BSD date (macOS)
+ date -j -f "%b %d %T %Y %Z" "$d" "+%s" 2>/dev/null && return
+}
+
 ############################################
 # URL NORMALIZATION
 ############################################
@@ -230,27 +241,47 @@ process_url() {
     ssl_status="HTTP_ONLY"
     ssl_days="N/A"
 
-    if curl -ksI \
-        --connect-timeout 5 \
-        --max-time 10 \
-        "https://$host" >/dev/null 2>&1; then
+    final_host=$(echo "$final_url" \
+        | sed -E 's#https?://##' \
+        | cut -d/ -f1 \
+        | cut -d: -f1)
+    final_host=$(echo "$final_url" \
+         | sed -E 's#https?://##' \
+         | cut -d/ -f1 \
+         | cut -d: -f1)
 
-        expiry=$(check_ssl "$host")
+    [[ -z "$final_host" ]] && final_host="$host"
+
+
+    if [[ "$final_url" =~ ^https:// ]]; then
+
+        expiry=$(check_ssl "$final_host")
 
         if [[ -n "$expiry" ]]; then
 
-            expiry_epoch=$(date -d "$expiry" +%s 2>/dev/null)
-            now_epoch=$(date +%s)
+            expiry_epoch=$(to_epoch "$expiry")
 
-            diff_days=$(( (expiry_epoch - now_epoch) / 86400 ))
+            if [[ -n "$expiry_epoch" ]]; then
 
-            if (( diff_days < 0 )); then
-                ssl_status="EXPIRED"
-                ssl_days="$diff_days"
+             now_epoch=$(date +%s)
+
+             diff_days=$(( (expiry_epoch - now_epoch) / 86400 ))
+
+             if (( diff_days < 0 )); then
+              ssl_status="EXPIRED"
+             else
+              ssl_status="OK"
+             fi
+
+             ssl_days="$diff_days"
+
             else
-                ssl_status="OK"
-                ssl_days="$diff_days"
+
+             ssl_status="SSL_ERROR"
+             ssl_days="N/A"
+
             fi
+
         else
             ssl_status="SSL_ERROR"
         fi
@@ -337,6 +368,7 @@ export -f resolve_ip
 export -f clean_field
 export -f split_ip
 export -f check_ssl
+export -f to_epoch
 export -f normalize_url
 export -f process_url
 
