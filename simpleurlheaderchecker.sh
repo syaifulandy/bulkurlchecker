@@ -64,12 +64,16 @@ WORKDIR=$(mktemp -d)
 
 CSV_DIR="$WORKDIR/csv"
 FAILED_DIR="$WORKDIR/failed"
+HDR_DIR="$WORKDIR/hdr"
 
 mkdir -p "$CSV_DIR"
 mkdir -p "$FAILED_DIR"
+mkdir -p "$HDR_DIR"
 
+export WORKDIR
 export CSV_DIR
 export FAILED_DIR
+export HDR_DIR
 
 ############################################
 # DNS RESOLVE
@@ -112,6 +116,47 @@ clean_field() {
 }
 
 ############################################
+# EXTRACT EXTRA HEADERS (ALL HOPS)
+############################################
+
+extract_extra_headers() {
+
+    local headers="$1"
+
+    echo "$headers" \
+        | tr -d '\r' \
+        | awk '
+            BEGIN { IGNORECASE = 1 }
+            /^[a-z0-9-]+:[[:space:]]*/ {
+                split($0, parts, ":")
+                name = parts[1]
+                sub(/^[^:]+:[[:space:]]*/, "", $0)
+                val = $0
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+
+                lname = tolower(name)
+                if (lname == "content-length" || lname == "date" || lname == "content-type" || lname == "set-cookie" || lname == "etag" || lname == "cache-control" || lname == "pragma" || lname == "expires" || lname == "strict-transport-security" || lname == "content-security-policy" || lname == "x-content-type-options" || lname == "referrer-policy" || lname == "permissions-policy" || lname == "alt-svc" || lname == "nel" || lname == "report-to" || lname == "cf-ray") {
+                    next
+                }
+
+                if (lname ~ /(version|owa|exchange|feserver|beserver|aspnet|powered|generator|backend|upstream|proxy|via|served-by|runtime|framework|engine|drupal|wp-|joomla|laravel|symfony|node|gunicorn|uvicorn|werkzeug|passenger|phusion|tomcat|jetty|jboss|weblogic|iis|apache|nginx|envoy|traefik|haproxy|cdn|cache|frame-options)/) {
+                    key = tolower(name) "=" tolower(val)
+                    entry = name ": " val
+                    if (!(key in seen)) {
+                        seen[key] = 1
+                        out[++n] = entry
+                    }
+                }
+            }
+            END {
+                for (i = 1; i <= n; i++) {
+                    printf "%s%s", out[i], (i < n ? " | " : "")
+                }
+            }
+        '
+}
+
+############################################
 # IP TYPE
 ############################################
 
@@ -124,7 +169,7 @@ split_ip() {
         return
     fi
 
-    # RFC1918
+    # RFC1918 + CGNAT
     if [[ "$ip" =~ ^10\. ]] || \
        [[ "$ip" =~ ^192\.168\. ]] || \
        [[ "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[0-1])\. ]] || \
@@ -135,7 +180,6 @@ split_ip() {
         echo "$ip|-"
     fi
 }
-
 
 check_ssl() {
 
@@ -151,13 +195,13 @@ check_ssl() {
 
 to_epoch() {
 
- local d="$1"
+    local d="$1"
 
- # GNU date (Linux)
- date -d "$d" +%s 2>/dev/null && return
+    # GNU date (Linux)
+    date -d "$d" +%s 2>/dev/null && return
 
- # BSD date (macOS)
- date -j -f "%b %d %T %Y %Z" "$d" "+%s" 2>/dev/null && return
+    # BSD date (macOS)
+    date -j -f "%b %d %T %Y %Z" "$d" "+%s" 2>/dev/null && return
 }
 
 ############################################
@@ -220,23 +264,44 @@ process_url() {
 
     ip=$(resolve_ip "$host")
 
-    page_info=$(curl -ksL \
-    --connect-timeout 5 \
-    --max-time 20 \
+    hdr_file="$HDR_DIR/${hash}_$$.txt"
+    rm -f "$hdr_file"
+
+    set +e
+    page_info=$(curl -ksLD "$hdr_file" \
+        --connect-timeout 5 \
+        --max-time 20 \
         --max-redirs 5 \
-        -w "\nFINALURL:%{url_effective}\nREDIRECTS:%{num_redirects}" \
+        -w "\nFINALURL:%{url_effective}\nREDIRECTS:%{num_redirects}\nHTTPSTATUS:%{http_code}" \
         "$url" 2>/dev/null)
+    curl_rc=$?
+    set -e
+
+    status_code=$(echo "$page_info" \
+        | sed -n 's/^HTTPSTATUS://p' \
+        | tail -n1)
 
     final_url=$(echo "$page_info" \
-        | sed -n 's/^FINALURL://p')
+        | sed -n 's/^FINALURL://p' \
+        | tail -n1)
 
     redirect_count=$(echo "$page_info" \
-        | sed -n 's/^REDIRECTS://p')
+        | sed -n 's/^REDIRECTS://p' \
+        | tail -n1)
 
     title=$(echo "$page_info" \
         | head -c 16384 \
         | grep -oim1 '<title[^>]*>.*</title>' \
         | sed -E 's#<title[^>]*>(.*)</title>#\1#I')
+
+    headers=$(cat "$hdr_file" 2>/dev/null)
+    rm -f "$hdr_file"
+
+    redirect_status="OK"
+    if [[ "$curl_rc" -eq 47 ]]; then
+        redirect_status="MAX_5_EXCEEDED"
+        [[ -z "$status_code" || "$status_code" == "000" ]] && status_code="302"
+    fi
 
     ssl_status="HTTP_ONLY"
     ssl_days="N/A"
@@ -245,13 +310,8 @@ process_url() {
         | sed -E 's#https?://##' \
         | cut -d/ -f1 \
         | cut -d: -f1)
-    final_host=$(echo "$final_url" \
-         | sed -E 's#https?://##' \
-         | cut -d/ -f1 \
-         | cut -d: -f1)
 
     [[ -z "$final_host" ]] && final_host="$host"
-
 
     if [[ "$final_url" =~ ^https:// ]]; then
 
@@ -263,23 +323,21 @@ process_url() {
 
             if [[ -n "$expiry_epoch" ]]; then
 
-             now_epoch=$(date +%s)
+                now_epoch=$(date +%s)
 
-             diff_days=$(( (expiry_epoch - now_epoch) / 86400 ))
+                diff_days=$(( (expiry_epoch - now_epoch) / 86400 ))
 
-             if (( diff_days < 0 )); then
-              ssl_status="EXPIRED"
-             else
-              ssl_status="OK"
-             fi
+                if (( diff_days < 0 )); then
+                    ssl_status="EXPIRED"
+                else
+                    ssl_status="OK"
+                fi
 
-             ssl_days="$diff_days"
+                ssl_days="$diff_days"
 
             else
-
-             ssl_status="SSL_ERROR"
-             ssl_days="N/A"
-
+                ssl_status="SSL_ERROR"
+                ssl_days="N/A"
             fi
 
         else
@@ -287,39 +345,30 @@ process_url() {
         fi
     fi
 
-    response=$(curl -ksIL \
-        --connect-timeout 5 \
-        --max-time 15 \
-        --max-redirs 5 \
-        -w "\nHTTPSTATUS:%{http_code}" \
-        "$url" 2>/dev/null)
-
-    status_code=$(echo "$response" \
-        | sed -n 's/^HTTPSTATUS://p')
-
-    headers=$(echo "$response" \
-        | sed '/^HTTPSTATUS:/d')
-
     server=$(echo "$headers" \
-    | grep -im1 '^server:' \
-    | sed 's/^[Ss]erver:[[:space:]]*//' \
-    | tr -d '\r')
+        | tr -d '\r' \
+        | grep -im1 '^server:' \
+        | sed 's/^[Ss]erver:[[:space:]]*//')
 
     x_powered_by=$(echo "$headers" \
-    | grep -im1 '^x-powered-by:' \
-    | sed 's/^[Xx]-[Pp]owered-[Bb]y:[[:space:]]*//' \
-    | tr -d '\r')
+        | tr -d '\r' \
+        | grep -im1 '^x-powered-by:' \
+        | sed 's/^[Xx]-[Pp]owered-[Bb]y:[[:space:]]*//')
 
     content_length=$(echo "$headers" \
-    | grep -im1 '^content-length:' \
-    | awk '{print $2}' \
-    | tr -d '\r')
+        | tr -d '\r' \
+        | grep -i '^content-length:' \
+        | tail -n1 \
+        | awk '{print $2}')
 
-    php_version=$(echo "$x_powered_by" \
-    | grep -oE 'PHP/[0-9.]+' \
-    | head -n1 \
-    | cut -d/ -f2 \
-    | tr -d '\r')
+    php_version=$(echo "$headers" \
+        | tr -d '\r' \
+        | grep -i '^x-powered-by:' \
+        | grep -oE 'PHP/[0-9.]+' \
+        | head -n1 \
+        | cut -d/ -f2)
+
+    extra_headers=$(extract_extra_headers "$headers")
 
     server=$(clean_field "$server")
     x_powered_by=$(clean_field "$x_powered_by")
@@ -327,7 +376,7 @@ process_url() {
     title=$(clean_field "$title")
     final_url=$(clean_field "$final_url")
     content_length=$(clean_field "$content_length")
-
+    extra_headers=$(clean_field "$extra_headers")
 
     server=${server//\"/\"\"}
     x_powered_by=${x_powered_by//\"/\"\"}
@@ -337,8 +386,9 @@ process_url() {
     content_length=${content_length//\"/\"\"}
     ssl_status=${ssl_status//\"/\"\"}
     ssl_days=${ssl_days//\"/\"\"}
+    redirect_status=${redirect_status//\"/\"\"}
+    extra_headers=${extra_headers//\"/\"\"}
 
-    
     [[ -z "$status_code" ]] && status_code="000"
     [[ -z "$ip" ]] && ip="N/A"
     IFS='|' read -r ip_internet ip_intranet <<< "$(split_ip "$ip")"
@@ -350,22 +400,26 @@ process_url() {
     [[ -z "$final_url" ]] && final_url="$url"
     [[ -z "$redirect_count" ]] && redirect_count="0"
     [[ -z "$content_length" ]] && content_length="N/A"
+    [[ -z "$extra_headers" ]] && extra_headers="N/A"
 
-    echo "\"$url\",\"$final_url\",\"$redirect_count\",\"$title\",\"$ip_internet\",\"$ip_intranet\",\"$status_code\",\"$content_length\",\"$server\",\"$x_powered_by\",\"$php_version\",\"$ssl_status\",\"$ssl_days\"" \
-    > "$CSV_DIR/${hash}.csv"
+    echo "\"$url\",\"$final_url\",\"$redirect_count\",\"$redirect_status\",\"$title\",\"$ip_internet\",\"$ip_intranet\",\"$status_code\",\"$content_length\",\"$server\",\"$x_powered_by\",\"$php_version\",\"$ssl_status\",\"$ssl_days\",\"$extra_headers\"" \
+        > "$CSV_DIR/${hash}.csv"
 
-    if [[ "$status_code" == "000" ]]; then
+    if [[ "$status_code" == "000" && "$redirect_status" != "MAX_5_EXCEEDED" ]]; then
         echo "$raw_url" > "$FAILED_DIR/${hash}.txt"
     fi
 
-    printf "[%s] %s | %s\n" \
+    printf "[%s] %s | %s | %s | %s\n" \
         "$status_code" \
         "$host" \
-        "$php_version"
+        "$php_version" \
+        "$redirect_status" \
+        "$extra_headers"
 }
 
 export -f resolve_ip
 export -f clean_field
+export -f extract_extra_headers
 export -f split_ip
 export -f check_ssl
 export -f to_epoch
@@ -415,7 +469,7 @@ done
 ############################################
 # BUILD OUTPUT
 ############################################
-echo "url,final_url,redirect_count,title,ip_internet,ip_intranet,status_code,content_length,server,x_powered_by,php_version,ssl_status,ssl_days_remaining" > "$OUTPUT"
+echo "url,final_url,redirect_count,redirect_status,title,ip_internet,ip_intranet,status_code,content_length,server,x_powered_by,php_version,ssl_status,ssl_days_remaining,extra_headers" > "$OUTPUT"
 
 find "$CSV_DIR" -name "*.csv" -type f \
 | sort \
